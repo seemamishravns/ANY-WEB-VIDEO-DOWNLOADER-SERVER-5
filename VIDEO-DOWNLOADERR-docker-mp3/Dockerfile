@@ -15,4 +15,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+RUN useradd -m -u 10001 appuser \
+    && mkdir -p /tmp/deva_downloads \
+    && chown -R appuser /tmp/deva_downloads /app
+USER appuser
+
 CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-10000}"]
