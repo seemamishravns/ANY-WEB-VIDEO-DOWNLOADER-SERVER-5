@@ -9,15 +9,16 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
-from collections import defaultdict, deque
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.security import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from fastapi import Header
 from pydantic import BaseModel, Field
 from typing import Literal
 import yt_dlp
+import requests
 
 from download_manager import (
     STORAGE_DIR,
@@ -35,7 +36,6 @@ from source_resolver import inspect_page
 #                   If empty/unset the API refuses every protected request.
 # ALLOWED_ORIGINS : comma-separated exact origins allowed by CORS
 #                   (e.g. "https://yourblog.blogspot.com"). Empty = no browser origin.
-# RATE_LIMIT_PER_MIN : max protected requests per minute per key+IP (default 20).
 # ENABLE_DOCS     : set to "1" to expose /docs and /openapi.json (off by default).
 _DOCS_ON = os.environ.get("ENABLE_DOCS") == "1"
 
@@ -58,61 +58,94 @@ app.add_middleware(
     allow_origins=_allowed_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-API-Key"],
+    allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
 
 _api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
-_rate_lock = threading.Lock()
-_rate_hits = defaultdict(deque)
+
+# Turnstile public access: short-lived bearer access passes.
+# No API request, daily-download, or concurrent-download quotas are applied.
+TURNSTILE_SECRET_KEY = os.environ.get("TURNSTILE_SECRET_KEY", "").strip()
+TURNSTILE_HOSTNAME = os.environ.get(
+    "TURNSTILE_HOSTNAME", "devawebvid.blogspot.com"
+).strip().lower()
+ACCESS_TOKEN_TTL_SECONDS = max(60, int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "1800")))
+_access_tokens = {}
+_access_lock = threading.RLock()
 
 
 def _configured_keys() -> list:
     return [k.strip() for k in os.environ.get("API_KEYS", "").split(",") if k.strip()]
 
 
-def _rate_limit_per_min() -> int:
-    try:
-        return max(1, int(os.environ.get("RATE_LIMIT_PER_MIN", "20")))
-    except ValueError:
-        return 20
-
-
-def require_api_key(request: Request, api_key: str = Depends(_api_key_header)) -> str:
-    """Fail closed: no configured keys -> 503; missing/wrong key -> 401."""
+def require_access(
+    api_key: str = Depends(_api_key_header),
+    authorization: str | None = Header(default=None),
+) -> str:
+    """Allow the owner's private API key or a valid Turnstile bearer pass."""
     keys = _configured_keys()
-    if not keys:
-        raise HTTPException(503, "API is not configured.")
-
     supplied = api_key or ""
-    matched = False
-    for key in keys:  # constant-time compare against every key, no early exit
-        if secrets.compare_digest(supplied.encode(), key.encode()):
-            matched = True
-    if not matched:
-        raise HTTPException(
-            401, "Invalid or missing API key.",
-            headers={"WWW-Authenticate": "ApiKey"},
-        )
+    if supplied and any(
+        secrets.compare_digest(supplied.encode(), key.encode()) for key in keys
+    ):
+        return "owner"
 
-    # Sliding-window rate limit per (key, client IP).
-    client_ip = request.client.host if request.client else "unknown"
-    bucket = (supplied, client_ip)
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+
     now = time.time()
-    limit = _rate_limit_per_min()
-    with _rate_lock:
-        hits = _rate_hits[bucket]
-        while hits and now - hits[0] > 60:
-            hits.popleft()
-        if len(hits) >= limit:
+    with _access_lock:
+        entry = _access_tokens.get(token)
+        if not entry or now >= entry["expires_at"]:
+            _access_tokens.pop(token, None)
             raise HTTPException(
-                429, "Too many requests. Please slow down.",
-                headers={"Retry-After": "60"},
+                401,
+                "CAPTCHA pass missing or expired. Please complete the security check again.",
             )
-        hits.append(now)
-        if len(_rate_hits) > 10000:  # bound memory
-            for b in [b for b, d in _rate_hits.items() if not d or now - d[-1] > 60]:
-                _rate_hits.pop(b, None)
-    return supplied
+        # Sliding idle expiry: active users keep their pass while requests continue.
+        entry["expires_at"] = now + ACCESS_TOKEN_TTL_SECONDS
+    return "public"
+
+
+@app.post("/api/access/verify")
+def verify_turnstile(payload: dict):
+    """Exchange a one-use Cloudflare Turnstile response for a temporary API pass."""
+    if not TURNSTILE_SECRET_KEY:
+        raise HTTPException(503, "Turnstile is not configured on the server.")
+
+    response_token = str(payload.get("token") or "").strip()
+    if not response_token:
+        raise HTTPException(400, "Please complete the CAPTCHA first.")
+
+    try:
+        response = requests.post(
+            "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+            data={"secret": TURNSTILE_SECRET_KEY, "response": response_token},
+            timeout=10,
+        )
+        response.raise_for_status()
+        result = response.json()
+    except Exception:
+        raise HTTPException(502, "Could not verify CAPTCHA. Please try again.")
+
+    if not result.get("success"):
+        raise HTTPException(403, "CAPTCHA verification failed. Please try again.")
+
+    hostname = str(result.get("hostname") or "").lower()
+    if TURNSTILE_HOSTNAME and hostname != TURNSTILE_HOSTNAME:
+        raise HTTPException(403, "CAPTCHA hostname did not match this website.")
+
+    access_token = secrets.token_urlsafe(36)
+    expires_at = time.time() + ACCESS_TOKEN_TTL_SECONDS
+    with _access_lock:
+        now = time.time()
+        for old_token, item in list(_access_tokens.items()):
+            if now >= item["expires_at"]:
+                _access_tokens.pop(old_token, None)
+        _access_tokens[access_token] = {"expires_at": expires_at}
+
+    return {"access_token": access_token, "expires_in": ACCESS_TOKEN_TTL_SECONDS}
 
 
 MAX_URL_LENGTH = 2048
@@ -396,7 +429,7 @@ def health():
 
 
 @app.post("/api/analyze")
-def analyze(req: AnalyzeRequest, _key: str = Depends(require_api_key)):
+def analyze(req: AnalyzeRequest, _key: str = Depends(require_access)):
     url = validate_public_http_url(req.url)
 
     try:
@@ -690,10 +723,9 @@ def process_download(job_id: str, url: str, download_type: str = "video", qualit
 def download(
     req: DownloadRequest,
     background_tasks: BackgroundTasks,
-    _key: str = Depends(require_api_key),
+    _key: str = Depends(require_access),
 ):
     url = validate_public_http_url(req.url)
-
     job = create_job()
 
     background_tasks.add_task(
@@ -712,7 +744,7 @@ def download(
 
 
 @app.get("/api/jobs/{job_id}")
-def download_status(job_id: str, _key: str = Depends(require_api_key)):
+def download_status(job_id: str, _key: str = Depends(require_access)):
     job = get_job(job_id)
 
     if not job:
