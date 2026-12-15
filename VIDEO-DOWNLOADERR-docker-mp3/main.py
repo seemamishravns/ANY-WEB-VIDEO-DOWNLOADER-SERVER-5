@@ -1,5 +1,7 @@
 import ipaddress
 import json
+import os
+import secrets
 import socket
 import subprocess
 import threading
@@ -7,7 +9,10 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from collections import defaultdict, deque
+
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
+from fastapi.security import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -25,18 +30,90 @@ from download_manager import (
 )
 from source_resolver import inspect_page
 
+# --- Security configuration (all via environment variables) -----------------
+# API_KEYS        : comma-separated secret keys allowed to use this API.
+#                   If empty/unset the API refuses every protected request.
+# ALLOWED_ORIGINS : comma-separated exact origins allowed by CORS
+#                   (e.g. "https://yourblog.blogspot.com"). Empty = no browser origin.
+# RATE_LIMIT_PER_MIN : max protected requests per minute per key+IP (default 20).
+# ENABLE_DOCS     : set to "1" to expose /docs and /openapi.json (off by default).
+_DOCS_ON = os.environ.get("ENABLE_DOCS") == "1"
+
 app = FastAPI(
     title="DEVA Universal Video Downloader API",
-    version="0.3.0",
+    version="0.4.0",
+    docs_url="/docs" if _DOCS_ON else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if _DOCS_ON else None,
 )
+
+_allowed_origins = [
+    o.strip().rstrip("/")
+    for o in os.environ.get("ALLOWED_ORIGINS", "").split(",")
+    if o.strip() and o.strip() != "*"
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["*"],
+    allow_headers=["Content-Type", "X-API-Key"],
 )
+
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+_rate_lock = threading.Lock()
+_rate_hits = defaultdict(deque)
+
+
+def _configured_keys() -> list:
+    return [k.strip() for k in os.environ.get("API_KEYS", "").split(",") if k.strip()]
+
+
+def _rate_limit_per_min() -> int:
+    try:
+        return max(1, int(os.environ.get("RATE_LIMIT_PER_MIN", "20")))
+    except ValueError:
+        return 20
+
+
+def require_api_key(request: Request, api_key: str = Depends(_api_key_header)) -> str:
+    """Fail closed: no configured keys -> 503; missing/wrong key -> 401."""
+    keys = _configured_keys()
+    if not keys:
+        raise HTTPException(503, "API is not configured.")
+
+    supplied = api_key or ""
+    matched = False
+    for key in keys:  # constant-time compare against every key, no early exit
+        if secrets.compare_digest(supplied.encode(), key.encode()):
+            matched = True
+    if not matched:
+        raise HTTPException(
+            401, "Invalid or missing API key.",
+            headers={"WWW-Authenticate": "ApiKey"},
+        )
+
+    # Sliding-window rate limit per (key, client IP).
+    client_ip = request.client.host if request.client else "unknown"
+    bucket = (supplied, client_ip)
+    now = time.time()
+    limit = _rate_limit_per_min()
+    with _rate_lock:
+        hits = _rate_hits[bucket]
+        while hits and now - hits[0] > 60:
+            hits.popleft()
+        if len(hits) >= limit:
+            raise HTTPException(
+                429, "Too many requests. Please slow down.",
+                headers={"Retry-After": "60"},
+            )
+        hits.append(now)
+        if len(_rate_hits) > 10000:  # bound memory
+            for b in [b for b, d in _rate_hits.items() if not d or now - d[-1] > 60]:
+                _rate_hits.pop(b, None)
+    return supplied
+
 
 MAX_URL_LENGTH = 2048
 MAX_DURATION_SECONDS = 4 * 60 * 60
@@ -319,7 +396,7 @@ def health():
 
 
 @app.post("/api/analyze")
-def analyze(req: AnalyzeRequest):
+def analyze(req: AnalyzeRequest, _key: str = Depends(require_api_key)):
     url = validate_public_http_url(req.url)
 
     try:
@@ -610,7 +687,11 @@ def process_download(job_id: str, url: str, download_type: str = "video", qualit
 
 
 @app.post("/api/download", status_code=202)
-def download(req: DownloadRequest, background_tasks: BackgroundTasks):
+def download(
+    req: DownloadRequest,
+    background_tasks: BackgroundTasks,
+    _key: str = Depends(require_api_key),
+):
     url = validate_public_http_url(req.url)
 
     job = create_job()
@@ -631,7 +712,7 @@ def download(req: DownloadRequest, background_tasks: BackgroundTasks):
 
 
 @app.get("/api/jobs/{job_id}")
-def download_status(job_id: str):
+def download_status(job_id: str, _key: str = Depends(require_api_key)):
     job = get_job(job_id)
 
     if not job:
